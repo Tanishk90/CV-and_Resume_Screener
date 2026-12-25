@@ -262,7 +262,15 @@ export default function HomePage() {
           };
         })
       );
-      results.sort((a, b) => b.total_score - a.total_score);
+      results.sort((a, b) => {
+        if (b.total_score !== a.total_score)
+          return b.total_score - a.total_score;
+        if (b.matched_required.length !== a.matched_required.length)
+          return b.matched_required.length - a.matched_required.length;
+        if (b.experience_years !== a.experience_years)
+          return b.experience_years - a.experience_years;
+        return b.matched_preferred.length - a.matched_preferred.length;
+      });
       setUploadedCohort(results);
       setCohortMode("uploaded");
     } catch (err: unknown) {
@@ -1118,14 +1126,29 @@ export default function HomePage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {displayedCohort.map((item, idx) => (
-                          <tr
-                            key={item.candidate_id || idx}
-                            className="hover:bg-slate-50/70"
-                          >
-                            <td className="px-4 py-3 font-mono text-slate-500">
-                              #{idx + 1}
-                            </td>
+                        {displayedCohort.map((item, idx) => {
+                          const firstRank =
+                            displayedCohort.findIndex(
+                              (c) => c.total_score === item.total_score
+                            ) + 1;
+                          const isTied =
+                            (idx > 0 &&
+                              displayedCohort[idx - 1].total_score ===
+                                item.total_score) ||
+                            (idx < displayedCohort.length - 1 &&
+                              displayedCohort[idx + 1].total_score ===
+                                item.total_score);
+                          const rankLabel = isTied
+                            ? `T-#${firstRank}`
+                            : `#${idx + 1}`;
+                          return (
+                            <tr
+                              key={item.candidate_id || idx}
+                              className="hover:bg-slate-50/70"
+                            >
+                              <td className="px-4 py-3 font-mono text-slate-500">
+                                {rankLabel}
+                              </td>
                             <td className="px-4 py-3">
                               <div className="font-medium text-slate-900">
                                 {item.candidate_id}
@@ -1182,7 +1205,8 @@ export default function HomePage() {
                               </button>
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

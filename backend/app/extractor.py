@@ -1,4 +1,5 @@
 from datetime import datetime
+from functools import lru_cache
 import re
 from app.models import ExtractedSkill
 
@@ -50,6 +51,7 @@ def canonicalize_skill(skill_name: str) -> str:
     return ALIAS_TO_CANONICAL.get(skill_name.strip().lower(), skill_name.strip())
 
 
+@lru_cache(maxsize=256)
 def _compile_alias_pattern(alias: str, force_case_sensitive: bool = False) -> re.Pattern[str]:
     escaped = re.escape(alias)
     left_boundary = r"(?<![A-Za-z0-9_.])" if alias.lower() in NO_LEADING_DOT_ALIASES else r"(?<![A-Za-z0-9_])"
@@ -59,34 +61,35 @@ def _compile_alias_pattern(alias: str, force_case_sensitive: bool = False) -> re
     return re.compile(rf"{left_boundary}{escaped}(?![A-Za-z0-9_])", flags)
 
 
+COMPILED_TAXONOMY_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
+    canonical: [(alias, _compile_alias_pattern(alias)) for alias in aliases]
+    for canonical, aliases in SKILL_TAXONOMY.items()
+}
+
+
 def extract_skills(text: str, extra_skills: list[str] | None = None) -> list[ExtractedSkill]:
-    taxonomy = dict(SKILL_TAXONOMY)
-    custom_case_sensitive: set[str] = set()
+    custom_patterns: dict[str, list[tuple[str, re.Pattern[str]]]] = {}
     if extra_skills:
         for s in extra_skills:
             cleaned = s.strip()
             if not cleaned:
                 continue
             canon = canonicalize_skill(cleaned)
-            if canon not in taxonomy:
-                if len(cleaned) <= 2 and cleaned.isalpha():
-                    taxonomy[canon] = [cleaned]
-                    custom_case_sensitive.add(cleaned)
-                else:
-                    taxonomy[canon] = [cleaned.lower()]
+            if canon not in COMPILED_TAXONOMY_PATTERNS and canon not in custom_patterns:
+                is_short_alpha = len(cleaned) <= 2 and cleaned.isalpha()
+                alias = cleaned if is_short_alpha else cleaned.lower()
+                custom_patterns[canon] = [
+                    (alias, _compile_alias_pattern(alias, force_case_sensitive=is_short_alpha))
+                ]
 
     lines = text.splitlines()
     results: list[ExtractedSkill] = []
 
-    for canonical, aliases in taxonomy.items():
+    all_patterns = list(COMPILED_TAXONOMY_PATTERNS.items()) + list(custom_patterns.items())
+    for canonical, patterns in all_patterns:
         matched_aliases: list[str] = []
         evidence_snippets: list[str] = []
         line_numbers: list[int] = []
-
-        patterns = [
-            (alias, _compile_alias_pattern(alias, force_case_sensitive=(alias in custom_case_sensitive)))
-            for alias in aliases
-        ]
 
         for line_idx, line in enumerate(lines, start=1):
             stripped = line.strip()

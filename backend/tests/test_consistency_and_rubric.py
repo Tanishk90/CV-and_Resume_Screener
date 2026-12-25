@@ -310,3 +310,29 @@ def test_phase3_experience_and_skill_extraction():
         s.canonical_name for s in extract_skills(explicit_go, extra_skills=["Go", "C++"])
     }
     assert {"Go", "C++", "Python"}.issubset(matched_explicit)
+
+
+def test_phase5_performance_and_ranking():
+    import time
+    from app.extractor import COMPILED_TAXONOMY_PATTERNS, SKILL_TAXONOMY
+
+    # 1. Precompiled regex patterns cover the full built-in taxonomy
+    assert set(COMPILED_TAXONOMY_PATTERNS.keys()) == set(SKILL_TAXONOMY.keys())
+
+    # 2. Batch ranking applies deterministic secondary tie-breakers and meets latency target
+    t0 = time.perf_counter()
+    batch_resp = client.post("/api/screen/batch", json={"anonymize": True})
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert batch_resp.status_code == 200
+    assert elapsed_ms < 1000.0
+    ranked = batch_resp.json()
+    assert len(ranked) == 20
+
+    # RES-004 (7.0 yrs) and RES-002 (5.5 yrs) both score 94.2; RES-004 must rank higher deterministically
+    by_id = {r["candidate_id"]: idx for idx, r in enumerate(ranked)}
+    assert ranked[by_id["RES-004"]]["total_score"] == ranked[by_id["RES-002"]]["total_score"]
+    assert by_id["RES-004"] < by_id["RES-002"]
+
+    # RES-019 (5.0 yrs) and RES-020 (4.0 yrs) both score 22.5; RES-019 must rank higher deterministically
+    assert ranked[by_id["RES-019"]]["total_score"] == ranked[by_id["RES-020"]]["total_score"]
+    assert by_id["RES-019"] < by_id["RES-020"]

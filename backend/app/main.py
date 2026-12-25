@@ -138,7 +138,15 @@ def screen_batch(req: BatchScreenRequest | None = None) -> list[ScreeningResult]
         )
         for r in SYNTHETIC_RESUMES
     ]
-    results.sort(key=lambda x: x.total_score, reverse=True)
+    results.sort(
+        key=lambda x: (
+            x.total_score,
+            len(x.matched_required),
+            x.experience_years,
+            len(x.matched_preferred),
+        ),
+        reverse=True,
+    )
     return results
 
 
