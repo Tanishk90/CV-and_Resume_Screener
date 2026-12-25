@@ -263,3 +263,50 @@ def test_phase2_privacy_and_docx_tables():
     # Ensure technical skills and experience evidence remain intact
     for kept in ("Python", "FastAPI", "React", "TypeScript", "PostgreSQL", "Docker", "5 years of experience"):
         assert kept in anon_text
+
+
+def test_phase3_experience_and_skill_extraction():
+    from app.extractor import extract_experience, extract_skills
+
+    # 1. Explicit years variants ("yrs", "years building", "Experience: X years")
+    yrs_a, _ = extract_experience("5 yrs of experience in backend systems.")
+    assert yrs_a == 5.0
+
+    yrs_b, _ = extract_experience("Senior Engineer with 4.5+ years building distributed APIs.")
+    assert yrs_b == 4.5
+
+    yrs_c, _ = extract_experience("Experience: 6 years")
+    assert yrs_c == 6.0
+
+    # 2. Month-year ranges, overlapping intervals, and education exclusion
+    work_resume = (
+        "EXPERIENCE\n"
+        "Senior Engineer, Alpha Corp (Jan 2020 - Mar 2024)\n"
+        "Consultant, Beta LLC (2021 - 2023)\n"
+        "EDUCATION\n"
+        "B.S. in Computer Science (2016 - 2020)"
+    )
+    merged_yrs, ev = extract_experience(work_resume)
+    # Jan 2020 -> Mar 2024 is 50 months (~4.2 yrs); overlapping 2021-2023 and education 2016-2020 must not inflate
+    assert 4.0 <= merged_yrs <= 4.3
+    assert all("2016 - 2020" not in item for item in ev)
+
+    # 3. Dynamic "Present" date handling
+    present_yrs, _ = extract_experience("EXPERIENCE\nEngineer, CloudCo (Jan 2023 - Present)")
+    assert present_yrs >= 2.0
+
+    # 4. Short/ambiguous skill matching: "go" in prose must NOT match Go; explicit "Go" or "Golang" MUST match
+    prose_only = "I like to go to the store and inspect app.py or Next.js."
+    matched_prose = {
+        s.canonical_name for s in extract_skills(prose_only, extra_skills=["Go", "C++"])
+    }
+    assert "Go" not in matched_prose
+    assert "Python" not in matched_prose  # app.py must not falsely trigger Python via .py
+    assert "JavaScript" not in matched_prose  # Next.js must not falsely trigger JavaScript via .js
+    assert "Next.js" in matched_prose
+
+    explicit_go = "Built high-throughput microservices in Go and C++ with Python."
+    matched_explicit = {
+        s.canonical_name for s in extract_skills(explicit_go, extra_skills=["Go", "C++"])
+    }
+    assert {"Go", "C++", "Python"}.issubset(matched_explicit)

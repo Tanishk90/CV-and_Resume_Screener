@@ -1,7 +1,8 @@
+from datetime import datetime
 import re
 from app.models import ExtractedSkill
 
-# Canonical skill -> list of aliases (matched case-insensitively with safe boundaries)
+# Canonical skill -> list of aliases (matched case-insensitively with safe boundaries unless noted)
 SKILL_TAXONOMY: dict[str, list[str]] = {
     "Python": ["python", "python3", "py"],
     "TypeScript": ["typescript", "ts"],
@@ -22,6 +23,9 @@ SKILL_TAXONOMY: dict[str, list[str]] = {
     "Flask": ["flask"],
     "Node.js": ["node.js", "nodejs", "nestjs", "express"],
     "Java": ["java", "spring boot"],
+    "Go": ["golang", "Go"],
+    "C++": ["c++", "cpp"],
+    "C#": ["c#", "csharp"],
     "PyTorch": ["pytorch"],
     "Terraform": ["terraform"],
     "React Native": ["react native"],
@@ -29,6 +33,10 @@ SKILL_TAXONOMY: dict[str, list[str]] = {
     "Airflow": ["airflow", "dbt"],
     "Tableau": ["tableau", "looker"],
 }
+
+# Short/ambiguous aliases that require case-sensitive matching or dot-boundary protection
+CASE_SENSITIVE_ALIASES = {"go", "c", "r"}
+NO_LEADING_DOT_ALIASES = {"py", "ts", "js"}
 
 # Build reverse lookup for canonicalizing JD skill names
 ALIAS_TO_CANONICAL: dict[str, str] = {}
@@ -42,19 +50,30 @@ def canonicalize_skill(skill_name: str) -> str:
     return ALIAS_TO_CANONICAL.get(skill_name.strip().lower(), skill_name.strip())
 
 
-def _compile_alias_pattern(alias: str) -> re.Pattern[str]:
+def _compile_alias_pattern(alias: str, force_case_sensitive: bool = False) -> re.Pattern[str]:
     escaped = re.escape(alias)
+    left_boundary = r"(?<![A-Za-z0-9_.])" if alias.lower() in NO_LEADING_DOT_ALIASES else r"(?<![A-Za-z0-9_])"
+    is_case_sensitive = force_case_sensitive or alias.lower() in CASE_SENSITIVE_ALIASES
+    flags = 0 if is_case_sensitive else re.IGNORECASE
     # Use non-alphanumeric boundaries so C++/CI/CD/Next.js/TS/py match cleanly without false positives
-    return re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
+    return re.compile(rf"{left_boundary}{escaped}(?![A-Za-z0-9_])", flags)
 
 
 def extract_skills(text: str, extra_skills: list[str] | None = None) -> list[ExtractedSkill]:
     taxonomy = dict(SKILL_TAXONOMY)
+    custom_case_sensitive: set[str] = set()
     if extra_skills:
         for s in extra_skills:
-            canon = canonicalize_skill(s)
+            cleaned = s.strip()
+            if not cleaned:
+                continue
+            canon = canonicalize_skill(cleaned)
             if canon not in taxonomy:
-                taxonomy[canon] = [s.lower()]
+                if len(cleaned) <= 2 and cleaned.isalpha():
+                    taxonomy[canon] = [cleaned]
+                    custom_case_sensitive.add(cleaned)
+                else:
+                    taxonomy[canon] = [cleaned.lower()]
 
     lines = text.splitlines()
     results: list[ExtractedSkill] = []
@@ -64,7 +83,10 @@ def extract_skills(text: str, extra_skills: list[str] | None = None) -> list[Ext
         evidence_snippets: list[str] = []
         line_numbers: list[int] = []
 
-        patterns = [(alias, _compile_alias_pattern(alias)) for alias in aliases]
+        patterns = [
+            (alias, _compile_alias_pattern(alias, force_case_sensitive=(alias in custom_case_sensitive)))
+            for alias in aliases
+        ]
 
         for line_idx, line in enumerate(lines, start=1):
             stripped = line.strip()
@@ -95,10 +117,40 @@ def extract_skills(text: str, extra_skills: list[str] | None = None) -> list[Ext
 
 
 EXPLICIT_YEARS_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\+?\s+years?\s+(?:of\s+)?(?:production\s+|industry\s+|software\s+|full-stack\s+|backend\s+|frontend\s+|engineering\s+|experience)",
+    r"(?:"
+    r"\b(\d+(?:\.\d+)?)\+?\s+(?:years?|yrs?)(?:'|\s+of)?\s+"
+    r"(?:production|industry|software|full-stack|backend|frontend|engineering|relevant|hands-on|professional|experience|building|developing|designing|leading|architecting|managing|working|in\b)"
+    r"|"
+    r"\bexperience\s*:\s*(\d+(?:\.\d+)?)\+?\s*(?:years?|yrs?)\b"
+    r")",
     re.IGNORECASE,
 )
-DATE_RANGE_RE = re.compile(r"\b(20\d{2}|19\d{2})\s*[-–—]\s*(20\d{2}|19\d{2}|present|current)\b", re.IGNORECASE)
+
+MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+MONTH_NAMES = "|".join(MONTH_MAP.keys())
+MONTH_DATE_RANGE_RE = re.compile(
+    rf"\b(?:({MONTH_NAMES})\s+)?(20\d{{2}}|19\d{{2}})\s*[-–—]\s*(?:(?:({MONTH_NAMES})\s+)?(20\d{{2}}|19\d{{2}})|(present|current))\b",
+    re.IGNORECASE,
+)
+EDUCATION_SECTION_HEADERS = {"education", "academic background", "academics", "certifications"}
+WORK_SECTION_HEADERS = {"experience", "work history", "work experience", "employment", "summary", "profile"}
+DEGREE_LINE_RE = re.compile(
+    r"\b(?:B\.S\.|B\.A\.|B\.F\.A\.|B\.Comm\.|M\.S\.|M\.A\.|Ph\.D\.|A\.S\.|BS|BA|MS|MA|PhD|Certificate)\b|\[INSTITUTION REDACTED\]",
+    re.IGNORECASE,
+)
 
 
 def extract_experience(text: str) -> tuple[float, list[str]]:
@@ -110,26 +162,69 @@ def extract_experience(text: str) -> tuple[float, list[str]]:
         if not stripped:
             continue
         for match in EXPLICIT_YEARS_RE.finditer(stripped):
-            val = float(match.group(1))
-            explicit_values.append(val)
-            evidence.append(f"Line {line_idx}: \"{stripped}\"")
-
-    if explicit_values:
-        return max(explicit_values), evidence[:3]
-
-    # Fallback: sum non-overlapping or distinct role date ranges
-    total_years = 0.0
-    for line_idx, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
-        for match in DATE_RANGE_RE.finditer(stripped):
-            start_yr = int(match.group(1))
-            end_raw = match.group(2).lower()
-            end_yr = 2026 if end_raw in {"present", "current"} else int(end_raw)
-            if end_yr >= start_yr:
-                total_years += max(0.5, float(end_yr - start_yr))
+            raw_val = match.group(1) or match.group(2)
+            if raw_val:
+                explicit_values.append(float(raw_val))
                 evidence.append(f"Line {line_idx}: \"{stripped}\"")
 
-    return round(min(total_years, 30.0), 1), evidence[:3]
+    if explicit_values:
+        return round(min(max(explicit_values), 30.0), 1), evidence[:3]
+
+    # Fallback: parse work date ranges (ignoring education sections/degrees) and merge overlaps
+    now = datetime.now()
+    current_month_idx = now.year * 12 + (now.month - 1)
+    intervals: list[tuple[int, int]] = []
+    in_education_section = False
+
+    for line_idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lowered = stripped.lower().rstrip(":")
+        if lowered in EDUCATION_SECTION_HEADERS:
+            in_education_section = True
+            continue
+        if lowered in WORK_SECTION_HEADERS:
+            in_education_section = False
+            continue
+        if in_education_section or DEGREE_LINE_RE.search(stripped):
+            continue
+
+        for match in MONTH_DATE_RANGE_RE.finditer(stripped):
+            start_mon_str, start_yr_str, end_mon_str, end_yr_str, present_str = match.groups()
+            start_yr = int(start_yr_str)
+            start_mon = MONTH_MAP[start_mon_str.lower()] if start_mon_str else 1
+            start_idx = start_yr * 12 + (start_mon - 1)
+
+            if present_str:
+                end_idx = current_month_idx
+            else:
+                end_yr = int(end_yr_str)
+                end_mon = MONTH_MAP[end_mon_str.lower()] if end_mon_str else 1
+                end_idx = end_yr * 12 + (end_mon - 1)
+
+            if end_idx >= start_idx:
+                # Same-year/month listing counts as at least 6 months (0.5 yrs)
+                if end_idx == start_idx:
+                    end_idx = start_idx + 6
+                intervals.append((start_idx, end_idx))
+                evidence.append(f"Line {line_idx}: \"{stripped}\"")
+
+    if not intervals:
+        return 0.0, []
+
+    intervals.sort()
+    merged: list[tuple[int, int]] = [intervals[0]]
+    for start_idx, end_idx in intervals[1:]:
+        prev_start, prev_end = merged[-1]
+        if start_idx <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end_idx))
+        else:
+            merged.append((start_idx, end_idx))
+
+    total_months = sum(end_idx - start_idx for start_idx, end_idx in merged)
+    total_years = round(min(total_months / 12.0, 30.0), 1)
+    return total_years, evidence[:3]
 
 
 IMPACT_METRIC_RE = re.compile(
