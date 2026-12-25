@@ -1,9 +1,12 @@
 import json
+import os
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from app.evaluator import EvaluationSuiteReport, run_full_evaluation
-from app.file_parser import extract_text_from_upload
+from app.file_parser import extract_text_from_upload, validate_upload_extension
 from app.models import (
     BatchScreenRequest,
     JobDescriptionInput,
@@ -13,6 +16,14 @@ from app.models import (
 from app.scorer import screen_resume
 from data.seed_data import DEFAULT_JOB_DESCRIPTION, SYNTHETIC_RESUMES
 
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+DEFAULT_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS).split(",")
+    if origin.strip()
+]
+
 app = FastAPI(
     title="Fair & Transparent CV/Resume Screener API",
     version="0.1.0",
@@ -20,10 +31,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
 
@@ -57,11 +68,26 @@ async def screen_upload(
     job_description_json: str = Form(default=""),
     anonymize: bool = Form(default=True),
 ) -> ScreeningResult:
-    content = await file.read()
+    filename = file.filename or "resume.txt"
+    try:
+        validate_upload_extension(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+        )
 
-    text = extract_text_from_upload(file.filename or "resume.txt", content)
+    try:
+        text = await run_in_threadpool(extract_text_from_upload, filename, content)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if len(text) < 10:
         raise HTTPException(
             status_code=400,
@@ -69,14 +95,23 @@ async def screen_upload(
         )
 
     if job_description_json.strip():
-        jd = JobDescriptionInput(**json.loads(job_description_json))
+        try:
+            jd_payload = json.loads(job_description_json)
+            if not isinstance(jd_payload, dict):
+                raise ValueError("Job description payload must be a JSON object.")
+            jd = JobDescriptionInput(**jd_payload)
+        except (json.JSONDecodeError, ValidationError, TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid job_description_json payload.",
+            ) from exc
     else:
         jd = JobDescriptionInput(**DEFAULT_JOB_DESCRIPTION)
 
     return screen_resume(
         raw_text=text,
         job_description=jd,
-        candidate_label=file.filename or "Uploaded Resume",
+        candidate_label=filename,
         anonymize=anonymize,
     )
 

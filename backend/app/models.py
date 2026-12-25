@@ -1,20 +1,27 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class JobDescriptionInput(BaseModel):
-    id: str = "custom-jd"
-    title: str = "Senior Full-Stack Engineer (AI Platform)"
+    id: str = Field(default="custom-jd", max_length=100)
+    title: str = Field(default="Senior Full-Stack Engineer (AI Platform)", max_length=200)
     min_years_experience: float = Field(default=4.0, ge=0.0, le=30.0)
-    required_skills: list[str]
-    preferred_skills: list[str] = Field(default_factory=list)
-    raw_text: str = ""
+    required_skills: list[str] = Field(max_length=50)
+    preferred_skills: list[str] = Field(default_factory=list, max_length=50)
+    raw_text: str = Field(default="", max_length=50_000)
 
 
 class ScreenTextRequest(BaseModel):
-    resume_text: str = Field(min_length=10)
-    candidate_label: str = "Uploaded Candidate"
+    resume_text: str = Field(min_length=10, max_length=100_000)
+    candidate_label: str = Field(default="Uploaded Candidate", max_length=200)
     job_description: JobDescriptionInput | None = None
     anonymize: bool = True
+
+    @field_validator("resume_text")
+    @classmethod
+    def validate_non_whitespace_resume(cls, value: str) -> str:
+        if len(value.strip()) < 10:
+            raise ValueError("Resume text must contain at least 10 non-whitespace characters.")
+        return value
 
 
 class BatchScreenRequest(BaseModel):

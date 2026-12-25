@@ -94,3 +94,73 @@ def test_api_evaluate_endpoint():
     assert report["consistency_pass_rate"] == 100.0
     assert report["average_rubric_score"] == 100.0
     assert len(report["rubric_reports"]) == 20
+
+
+def test_phase1_upload_and_api_security():
+    # Reject unsupported file extension
+    bad_ext = client.post(
+        "/api/screen/upload",
+        files={"file": ("malware.exe", b"Python FastAPI React TypeScript PostgreSQL Docker", "application/octet-stream")},
+    )
+    assert bad_ext.status_code == 400
+
+    # Reject corrupt PDF and corrupt DOCX cleanly (400 instead of 500)
+    bad_pdf = client.post(
+        "/api/screen/upload",
+        files={"file": ("corrupt.pdf", b"not a valid pdf stream", "application/pdf")},
+    )
+    assert bad_pdf.status_code == 400
+
+    bad_docx = client.post(
+        "/api/screen/upload",
+        files={
+            "file": (
+                "corrupt.docx",
+                b"not a valid zip archive",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert bad_docx.status_code == 400
+
+    # Reject malformed job_description_json cleanly (400 instead of 500)
+    bad_jd = client.post(
+        "/api/screen/upload",
+        files={"file": ("ok.txt", b"5 years of experience in Python and FastAPI.", "text/plain")},
+        data={"job_description_json": "{malformed json"},
+    )
+    assert bad_jd.status_code == 400
+
+    # Reject oversized file upload (> 5 MB) with 413
+    oversized = client.post(
+        "/api/screen/upload",
+        files={"file": ("huge.txt", b"a" * (5 * 1024 * 1024 + 10), "text/plain")},
+    )
+    assert oversized.status_code == 413
+
+    # Reject whitespace-only resume text and oversized resume text on /api/screen
+    ws_resp = client.post("/api/screen", json={"resume_text": "          "})
+    assert ws_resp.status_code == 422
+
+    huge_text_resp = client.post("/api/screen", json={"resume_text": "a" * 100_001})
+    assert huge_text_resp.status_code == 422
+
+    # Allow valid .md upload and verify CORS headers are restricted to allowed origin
+    md_resp = client.post(
+        "/api/screen/upload",
+        files={
+            "file": (
+                "dev.md",
+                b"# Resume\n5 years of experience in Python, FastAPI, React, TypeScript, PostgreSQL, Docker.",
+                "text/markdown",
+            )
+        },
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert md_resp.status_code == 200
+    assert md_resp.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert md_resp.headers.get("access-control-allow-credentials") is None
+
+    evil_cors = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert evil_cors.status_code == 200
+    assert evil_cors.headers.get("access-control-allow-origin") is None
