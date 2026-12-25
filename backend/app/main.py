@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
@@ -108,10 +109,15 @@ async def screen_upload(
     else:
         jd = JobDescriptionInput(**DEFAULT_JOB_DESCRIPTION)
 
+    safe_label = (
+        f"Uploaded Candidate ({Path(filename).suffix.lower()})"
+        if anonymize
+        else filename
+    )
     return screen_resume(
         raw_text=text,
         job_description=jd,
-        candidate_label=filename,
+        candidate_label=safe_label,
         anonymize=anonymize,
     )
 

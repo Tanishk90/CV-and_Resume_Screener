@@ -164,3 +164,102 @@ def test_phase1_upload_and_api_security():
     evil_cors = client.get("/api/health", headers={"Origin": "https://evil.example"})
     assert evil_cors.status_code == 200
     assert evil_cors.headers.get("access-control-allow-origin") is None
+
+
+def test_phase2_privacy_and_docx_tables():
+    # 1. Filename PII must not leak into candidate_label when anonymize=True
+    upload_resp = client.post(
+        "/api/screen/upload",
+        files={
+            "file": (
+                "Jordan_Taylor_Confidential_CV.txt",
+                b"Jordan Taylor\njordan@example.com\n5 years of experience in Python, FastAPI, React, TypeScript, PostgreSQL, Docker.",
+                "text/plain",
+            )
+        },
+        data={"anonymize": "true"},
+    )
+    assert upload_resp.status_code == 200
+    upload_body = upload_resp.json()
+    assert "Jordan" not in upload_body["candidate_label"]
+    assert "Taylor" not in upload_body["candidate_label"]
+
+    # When anonymize=False, preserve original filename for debugging/non-blind mode
+    non_blind_resp = client.post(
+        "/api/screen/upload",
+        files={
+            "file": (
+                "Jordan_Taylor_CV.txt",
+                b"Jordan Taylor\n5 years of experience in Python, FastAPI, React, TypeScript, PostgreSQL, Docker.",
+                "text/plain",
+            )
+        },
+        data={"anonymize": "false"},
+    )
+    assert non_blind_resp.status_code == 200
+    assert non_blind_resp.json()["candidate_label"] == "Jordan_Taylor_CV.txt"
+
+    # 2. DOCX tables and headers must be extracted and anonymized
+    doc = Document()
+    doc.sections[0].header.paragraphs[0].text = "Dr. José A. García | Arlington, VA | +44 20 7946 0958"
+    tbl = doc.add_table(rows=2, cols=2)
+    tbl.cell(0, 0).text = "Experience"
+    tbl.cell(0, 1).text = "5 years of experience in Python, FastAPI, React, TypeScript, PostgreSQL, Docker."
+    tbl.cell(1, 0).text = "Education"
+    tbl.cell(1, 1).text = "Stanford University - B.S. in Computer Science (2020)"
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+
+    docx_resp = client.post(
+        "/api/screen/upload",
+        files={
+            "file": (
+                "José_García_Resume.docx",
+                buf.read(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+        data={"anonymize": "true"},
+    )
+    assert docx_resp.status_code == 200
+    docx_body = docx_resp.json()
+    anon = docx_body["redaction"]["anonymized_text"]
+    assert set(docx_body["matched_required"]) == {
+        "Python",
+        "TypeScript",
+        "React",
+        "FastAPI",
+        "PostgreSQL",
+        "Docker",
+    }
+    assert "José" not in anon and "García" not in anon
+    assert "Arlington, VA" not in anon
+    assert "+44 20 7946 0958" not in anon
+    assert "Stanford University" not in anon
+    assert "[CANDIDATE NAME REDACTED]" in anon
+    assert "[LOCATION REDACTED]" in anon
+    assert "[PHONE REDACTED]" in anon
+    assert "[INSTITUTION REDACTED]" in anon
+
+    # 3. Line-2 name after CV banner, international location, she/they pronouns, and "from <University>"
+    screen_resp = client.post(
+        "/api/screen",
+        json={
+            "resume_text": (
+                "CURRICULUM VITAE\n"
+                "Dr. Emily R. Chen\n"
+                "London, UK | she/they | gitlab.com/emilychen\n"
+                "5 years of experience in Python, FastAPI, React, TypeScript, PostgreSQL, Docker.\n"
+                "M.S. in Computer Science from Massachusetts Institute of Technology (2021)"
+            ),
+            "anonymize": True,
+        },
+    )
+    assert screen_resp.status_code == 200
+    anon_text = screen_resp.json()["redaction"]["anonymized_text"]
+    for leaked in ("Emily", "Chen", "London, UK", "she/they", "gitlab.com", "Massachusetts Institute of Technology"):
+        assert leaked not in anon_text
+    # Ensure technical skills and experience evidence remain intact
+    for kept in ("Python", "FastAPI", "React", "TypeScript", "PostgreSQL", "Docker", "5 years of experience"):
+        assert kept in anon_text
