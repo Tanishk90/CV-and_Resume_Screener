@@ -9,6 +9,7 @@ import {
   EyeOff,
   FileText,
   FlaskConical,
+  Loader2,
   Scale,
   ShieldCheck,
   Sparkles,
@@ -55,6 +56,7 @@ export default function HomePage() {
   const [resumes, setResumes] = useState<SyntheticResume[]>([]);
   const [selectedResumeId, setSelectedResumeId] = useState<string>("RES-001");
   const [resumeText, setResumeText] = useState<string>("");
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [candidateLabel, setCandidateLabel] = useState<string>(
     "Strong Match — Full-Stack + AI Platform (6 yrs)"
   );
@@ -64,11 +66,18 @@ export default function HomePage() {
 
   const [result, setResult] = useState<ScreeningResult | null>(null);
   const [cohortResults, setCohortResults] = useState<ScreeningResult[]>([]);
+  const [uploadedCohort, setUploadedCohort] = useState<ScreeningResult[]>([]);
+  const [cohortMode, setCohortMode] = useState<"synthetic" | "uploaded">(
+    "synthetic"
+  );
+  const [cohortConfigKey, setCohortConfigKey] = useState<string>("");
   const [evalReport, setEvalReport] = useState<EvaluationSuiteReport | null>(
     null
   );
+  const [evalConfigKey, setEvalConfigKey] = useState<string>("");
 
   const [loading, setLoading] = useState<boolean>(false);
+  const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -96,12 +105,15 @@ export default function HomePage() {
             ? e.message
             : "Could not connect to FastAPI backend on port 8000."
         );
+      } finally {
+        setInitialLoading(false);
       }
     })();
   }, []);
 
   async function handleSelectSynthetic(id: string) {
     setSelectedResumeId(id);
+    setUploadedFile(null);
     const found = resumes.find((r) => r.id === id);
     if (!found || !jd) return;
     setResumeText(found.raw_text);
@@ -123,8 +135,67 @@ export default function HomePage() {
     }
   }
 
+  async function handleToggleAnonymize(nextAnonymize: boolean) {
+    setAnonymize(nextAnonymize);
+    if (!jd) return;
+    if (uploadedFile) {
+      setError(null);
+      setLoading(true);
+      try {
+        const res = await screenUpload({
+          file: uploadedFile,
+          job_description: jd,
+          anonymize: nextAnonymize,
+        });
+        setResult(res);
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error ? err.message : "Upload screening failed"
+        );
+      } finally {
+        setLoading(false);
+      }
+    } else if (resumeText.trim().length >= 10) {
+      setError(null);
+      setLoading(true);
+      try {
+        const res = await screenText({
+          resume_text: resumeText,
+          candidate_label: candidateLabel || "Custom Resume",
+          job_description: jd,
+          anonymize: nextAnonymize,
+        });
+        setResult(res);
+      } catch (e: unknown) {
+        setError(e instanceof Error ? e.message : "Screening failed");
+      } finally {
+        setLoading(false);
+      }
+    }
+  }
+
   async function handleScreenText() {
-    if (!jd || resumeText.trim().length < 10) {
+    if (!jd) return;
+    if (uploadedFile && resumeText.trim().length === 0) {
+      setError(null);
+      setLoading(true);
+      try {
+        const res = await screenUpload({
+          file: uploadedFile,
+          job_description: jd,
+          anonymize,
+        });
+        setResult(res);
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error ? err.message : "Upload screening failed"
+        );
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+    if (resumeText.trim().length < 10) {
       setError("Please provide at least 10 characters of resume text.");
       return;
     }
@@ -150,14 +221,54 @@ export default function HomePage() {
     if (!file || !jd) return;
     setError(null);
     setLoading(true);
-    setCandidateLabel(file.name);
+    setUploadedFile(file);
+    setCandidateLabel(anonymize ? "Uploaded Candidate" : file.name);
     setSelectedResumeId("custom-upload");
     try {
       const res = await screenUpload({ file, job_description: jd, anonymize });
       setResult(res);
-      setResumeText(res.redaction.anonymized_text);
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith(".txt") || lowerName.endsWith(".md")) {
+        // Keep original plain-text/markdown content separate from anonymized_text
+        setResumeText(await file.text());
+      } else {
+        setResumeText("");
+      }
     } catch (err: unknown) {
+      setUploadedFile(null);
       setError(err instanceof Error ? err.message : "Upload screening failed");
+    } finally {
+      setLoading(false);
+      e.target.value = "";
+    }
+  }
+
+  async function handleCohortUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0 || !jd) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const results = await Promise.all(
+        files.map(async (file, idx) => {
+          const res = await screenUpload({
+            file,
+            job_description: jd,
+            anonymize,
+          });
+          return {
+            ...res,
+            candidate_id: `UPL-${String(idx + 1).padStart(3, "0")}`,
+          };
+        })
+      );
+      results.sort((a, b) => b.total_score - a.total_score);
+      setUploadedCohort(results);
+      setCohortMode("uploaded");
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : "Cohort upload screening failed"
+      );
     } finally {
       setLoading(false);
       e.target.value = "";
@@ -171,6 +282,7 @@ export default function HomePage() {
     try {
       const list = await screenBatch({ job_description: jd, anonymize });
       setCohortResults(list);
+      setCohortConfigKey(JSON.stringify({ jd, anonymize }));
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Batch screening failed");
     } finally {
@@ -185,6 +297,7 @@ export default function HomePage() {
     try {
       const rep = await runEvaluation(jd);
       setEvalReport(rep);
+      setEvalConfigKey(JSON.stringify(jd));
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Evaluation failed");
     } finally {
@@ -192,14 +305,17 @@ export default function HomePage() {
     }
   }
 
+  const displayedCohort =
+    cohortMode === "uploaded" ? uploadedCohort : cohortResults;
+
   return (
     <div className="min-h-screen flex flex-col">
       {/* Top Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="h-9 w-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-sm">
-              <Scale className="h-5 w-5" />
+              <Scale className="h-5 w-5" aria-hidden="true" />
             </div>
             <div>
               <h1 className="text-base font-semibold text-slate-900 leading-tight">
@@ -211,8 +327,16 @@ export default function HomePage() {
             </div>
           </div>
 
-          <nav className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+          <nav
+            role="tablist"
+            aria-label="Workspace sections"
+            className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg"
+          >
             <button
+              id="tab-single"
+              role="tab"
+              aria-selected={activeTab === "single"}
+              aria-controls="panel-single"
               onClick={() => setActiveTab("single")}
               className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition ${
                 activeTab === "single"
@@ -220,13 +344,23 @@ export default function HomePage() {
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              <FileText className="h-3.5 w-3.5" />
+              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
               Screen Resume
             </button>
             <button
+              id="tab-cohort"
+              role="tab"
+              aria-selected={activeTab === "cohort"}
+              aria-controls="panel-cohort"
               onClick={() => {
                 setActiveTab("cohort");
-                if (cohortResults.length === 0) handleRunBatch();
+                const currentKey = JSON.stringify({ jd, anonymize });
+                if (
+                  cohortMode === "synthetic" &&
+                  (cohortResults.length === 0 || cohortConfigKey !== currentKey)
+                ) {
+                  handleRunBatch();
+                }
               }}
               className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition ${
                 activeTab === "cohort"
@@ -234,13 +368,20 @@ export default function HomePage() {
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              <Users className="h-3.5 w-3.5" />
+              <Users className="h-3.5 w-3.5" aria-hidden="true" />
               20-Resume Cohort
             </button>
             <button
+              id="tab-eval"
+              role="tab"
+              aria-selected={activeTab === "eval"}
+              aria-controls="panel-eval"
               onClick={() => {
                 setActiveTab("eval");
-                if (!evalReport) handleRunEval();
+                const currentKey = JSON.stringify(jd);
+                if (!evalReport || evalConfigKey !== currentKey) {
+                  handleRunEval();
+                }
               }}
               className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition ${
                 activeTab === "eval"
@@ -248,7 +389,7 @@ export default function HomePage() {
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              <FlaskConical className="h-3.5 w-3.5" />
+              <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
               Consistency & Rubric Eval
             </button>
           </nav>
@@ -257,44 +398,66 @@ export default function HomePage() {
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {error && (
-          <div className="mb-5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 shrink-0" />
+          <div
+            role="alert"
+            className="mb-5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 flex items-center gap-2"
+          >
+            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
 
         {/* TAB 1: SINGLE RESUME SCREENER */}
         {activeTab === "single" && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div
+            id="panel-single"
+            role="tabpanel"
+            aria-labelledby="tab-single"
+            className="grid grid-cols-1 lg:grid-cols-12 gap-6"
+          >
             {/* Left Column: Input & Controls */}
             <div className="lg:col-span-5 space-y-5">
               <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <h2 className="text-sm font-semibold text-slate-900">
                     1. Resume Input
                   </h2>
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-slate-700">
+                  <label
+                    htmlFor="blind-screening-toggle"
+                    className="inline-flex items-center gap-2 cursor-pointer text-xs font-medium text-slate-700"
+                  >
                     <input
+                      id="blind-screening-toggle"
                       type="checkbox"
                       checked={anonymize}
-                      onChange={(e) => setAnonymize(e.target.checked)}
+                      onChange={(e) => handleToggleAnonymize(e.target.checked)}
                       className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                     />
-                    <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                    <ShieldCheck
+                      className="h-4 w-4 text-emerald-600"
+                      aria-hidden="true"
+                    />
                     Blind Screening (Redact PII)
                   </label>
                 </div>
 
                 {/* Upload Dropzone */}
-                <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 rounded-lg p-4 hover:border-indigo-400 hover:bg-indigo-50/40 transition cursor-pointer">
-                  <Upload className="h-5 w-5 text-indigo-600 mb-1" />
+                <label
+                  htmlFor="resume-file-input"
+                  className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 rounded-lg p-4 hover:border-indigo-400 hover:bg-indigo-50/40 transition cursor-pointer"
+                >
+                  <Upload
+                    className="h-5 w-5 text-indigo-600 mb-1"
+                    aria-hidden="true"
+                  />
                   <span className="text-xs font-medium text-slate-700">
                     Upload resume (.pdf, .docx, .txt, .md)
                   </span>
-                  <span className="text-[11px] text-slate-400 mt-0.5">
+                  <span className="text-[11px] text-slate-400 mt-0.5 text-center">
                     Parsed locally by FastAPI — PII redacted before scoring
                   </span>
                   <input
+                    id="resume-file-input"
                     type="file"
                     accept=".pdf,.docx,.txt,.md"
                     onChange={handleFileUpload}
@@ -302,15 +465,40 @@ export default function HomePage() {
                   />
                 </label>
 
+                {uploadedFile && (
+                  <div className="rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 flex items-center justify-between gap-2 text-xs text-indigo-900">
+                    <span className="truncate">
+                      Uploaded file active:{" "}
+                      <strong>
+                        {anonymize
+                          ? `Candidate file (${uploadedFile.name.split(".").pop()})`
+                          : uploadedFile.name}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setUploadedFile(null)}
+                      className="text-indigo-700 hover:text-indigo-900 font-medium shrink-0"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+
                 {/* Synthetic Dataset Selector */}
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                  <label
+                    htmlFor="synthetic-resume-select"
+                    className="block text-xs font-medium text-slate-600 mb-1"
+                  >
                     Or choose from 20 Synthetic / Anonymized Resumes:
                   </label>
                   <select
+                    id="synthetic-resume-select"
                     value={selectedResumeId}
+                    disabled={loading}
                     onChange={(e) => handleSelectSynthetic(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
                   >
                     {resumes.map((r) => (
                       <option key={r.id} value={r.id}>
@@ -328,18 +516,29 @@ export default function HomePage() {
                 {/* Resume Textarea */}
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-medium text-slate-600">
-                      Resume Text
+                    <label
+                      htmlFor="resume-text-input"
+                      className="text-xs font-medium text-slate-600"
+                    >
+                      Resume Text (Original Input)
                     </label>
                     <span className="text-[11px] text-slate-400">
-                      {resumeText.split("\n").length} lines
+                      {resumeText ? resumeText.split("\n").length : 0} lines
                     </span>
                   </div>
                   <textarea
+                    id="resume-text-input"
                     rows={10}
                     value={resumeText}
-                    onChange={(e) => setResumeText(e.target.value)}
-                    placeholder="Paste resume text here..."
+                    onChange={(e) => {
+                      setResumeText(e.target.value);
+                      if (uploadedFile) setUploadedFile(null);
+                    }}
+                    placeholder={
+                      uploadedFile
+                        ? "Binary file (.pdf/.docx) is active above. Inspect redacted text on the right, or paste text here to override."
+                        : "Paste resume text here..."
+                    }
                     className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
@@ -349,7 +548,11 @@ export default function HomePage() {
                   disabled={loading}
                   className="w-full py-2.5 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium flex items-center justify-center gap-2 shadow-sm transition"
                 >
-                  <Sparkles className="h-4 w-4" />
+                  {loading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  )}
                   {loading ? "Screening..." : "Screen Resume"}
                 </button>
               </div>
@@ -416,10 +619,14 @@ export default function HomePage() {
                   ) : (
                     <div className="space-y-3 text-xs">
                       <div>
-                        <label className="block font-medium text-slate-600 mb-1">
+                        <label
+                          htmlFor="jd-title-input"
+                          className="block font-medium text-slate-600 mb-1"
+                        >
                           Role Title
                         </label>
                         <input
+                          id="jd-title-input"
                           type="text"
                           value={jd.title}
                           onChange={(e) =>
@@ -429,10 +636,14 @@ export default function HomePage() {
                         />
                       </div>
                       <div>
-                        <label className="block font-medium text-slate-600 mb-1">
+                        <label
+                          htmlFor="jd-min-exp-input"
+                          className="block font-medium text-slate-600 mb-1"
+                        >
                           Min Years Experience
                         </label>
                         <input
+                          id="jd-min-exp-input"
                           type="number"
                           step="0.5"
                           min="0"
@@ -447,10 +658,14 @@ export default function HomePage() {
                         />
                       </div>
                       <div>
-                        <label className="block font-medium text-slate-600 mb-1">
+                        <label
+                          htmlFor="jd-req-skills-input"
+                          className="block font-medium text-slate-600 mb-1"
+                        >
                           Required Skills (comma-separated)
                         </label>
                         <input
+                          id="jd-req-skills-input"
                           type="text"
                           value={jd.required_skills.join(", ")}
                           onChange={(e) =>
@@ -466,10 +681,14 @@ export default function HomePage() {
                         />
                       </div>
                       <div>
-                        <label className="block font-medium text-slate-600 mb-1">
+                        <label
+                          htmlFor="jd-pref-skills-input"
+                          className="block font-medium text-slate-600 mb-1"
+                        >
                           Preferred Skills (comma-separated)
                         </label>
                         <input
+                          id="jd-pref-skills-input"
                           type="text"
                           value={jd.preferred_skills.join(", ")}
                           onChange={(e) =>
@@ -739,8 +958,18 @@ export default function HomePage() {
                   </div>
                 </>
               ) : (
-                <div className="bg-white rounded-xl border border-slate-200 p-12 text-center text-sm text-slate-500">
-                  Loading screening results...
+                <div
+                  aria-live="polite"
+                  className="bg-white rounded-xl border border-slate-200 p-12 text-center text-sm text-slate-500 flex items-center justify-center gap-2"
+                >
+                  {initialLoading && (
+                    <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
+                  )}
+                  <span>
+                    {initialLoading
+                      ? "Loading screening results..."
+                      : "Select or upload a resume to inspect results."}
+                  </span>
                 </div>
               )}
             </div>
@@ -749,55 +978,121 @@ export default function HomePage() {
 
         {/* TAB 2: 20-RESUME COHORT */}
         {activeTab === "cohort" && (
-          <div className="space-y-5">
+          <div
+            id="panel-cohort"
+            role="tabpanel"
+            aria-labelledby="tab-cohort"
+            className="space-y-5"
+          >
             <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
-                  20-Resume Synthetic Cohort Screening
+                  {cohortMode === "uploaded"
+                    ? "Custom Uploaded Cohort Screening"
+                    : "20-Resume Synthetic Cohort Screening"}
                 </h2>
                 <p className="text-xs text-slate-500">
-                  All 20 anonymized resumes scored deterministically against{" "}
-                  <strong>{jd?.title}</strong> (Blind Screening:{" "}
+                  {cohortMode === "uploaded"
+                    ? `${uploadedCohort.length} uploaded resumes scored deterministically`
+                    : "All 20 anonymized resumes scored deterministically"}{" "}
+                  against <strong>{jd?.title}</strong> (Blind Screening:{" "}
                   {anonymize ? "ON" : "OFF"}).
                 </p>
               </div>
-              <button
-                onClick={handleRunBatch}
-                disabled={loading}
-                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium shadow-sm"
-              >
-                {loading ? "Screening..." : "Re-run All 20"}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center bg-slate-100 p-0.5 rounded-lg text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCohortMode("synthetic");
+                      if (cohortResults.length === 0) handleRunBatch();
+                    }}
+                    className={`px-2.5 py-1 rounded-md font-medium transition ${
+                      cohortMode === "synthetic"
+                        ? "bg-white text-indigo-700 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    20 Synthetic
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCohortMode("uploaded")}
+                    className={`px-2.5 py-1 rounded-md font-medium transition ${
+                      cohortMode === "uploaded"
+                        ? "bg-white text-indigo-700 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Uploaded ({uploadedCohort.length})
+                  </button>
+                </div>
+
+                <label
+                  htmlFor="cohort-upload-input"
+                  className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium shadow-sm cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <Upload className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+                  Upload Cohort Files
+                  <input
+                    id="cohort-upload-input"
+                    type="file"
+                    multiple
+                    accept=".pdf,.docx,.txt,.md"
+                    onChange={handleCohortUpload}
+                    className="hidden"
+                  />
+                </label>
+
+                {cohortMode === "synthetic" && (
+                  <button
+                    onClick={handleRunBatch}
+                    disabled={loading}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-medium shadow-sm inline-flex items-center gap-1.5"
+                  >
+                    {loading && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    )}
+                    {loading ? "Screening..." : "Re-run All 20"}
+                  </button>
+                )}
+              </div>
             </div>
 
-            {cohortResults.length > 0 && (
+            {displayedCohort.length === 0 ? (
+              <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-xs text-slate-500">
+                {cohortMode === "uploaded"
+                  ? "No uploaded cohort yet. Use 'Upload Cohort Files' above to rank multiple .pdf, .docx, .txt, or .md resumes."
+                  : "Loading cohort results..."}
+              </div>
+            ) : (
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                   <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
                     <p className="text-xs text-slate-500">Total Screened</p>
                     <p className="text-2xl font-bold text-slate-900 mt-1">
-                      {cohortResults.length}
+                      {displayedCohort.length}
                     </p>
                   </div>
                   <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
                     <p className="text-xs text-slate-500">Strong Matches (80+)</p>
                     <p className="text-2xl font-bold text-emerald-600 mt-1">
-                      {cohortResults.filter((r) => r.total_score >= 80).length}
+                      {displayedCohort.filter((r) => r.total_score >= 80).length}
                     </p>
                   </div>
                   <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
                     <p className="text-xs text-slate-500">Cohort Mean Score</p>
                     <p className="text-2xl font-bold text-indigo-600 mt-1">
                       {(
-                        cohortResults.reduce((a, b) => a + b.total_score, 0) /
-                        cohortResults.length
+                        displayedCohort.reduce((a, b) => a + b.total_score, 0) /
+                        displayedCohort.length
                       ).toFixed(1)}
                     </p>
                   </div>
                   <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
                     <p className="text-xs text-slate-500">PII Items Redacted</p>
                     <p className="text-2xl font-bold text-slate-900 mt-1">
-                      {cohortResults.reduce(
+                      {displayedCohort.reduce(
                         (a, b) => a + b.redaction.pii_count,
                         0
                       )}
@@ -823,7 +1118,7 @@ export default function HomePage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {cohortResults.map((item, idx) => (
+                        {displayedCohort.map((item, idx) => (
                           <tr
                             key={item.candidate_id || idx}
                             className="hover:bg-slate-50/70"
@@ -869,8 +1164,15 @@ export default function HomePage() {
                             <td className="px-4 py-3 text-right">
                               <button
                                 onClick={() => {
-                                  if (item.candidate_id) {
+                                  if (
+                                    cohortMode === "synthetic" &&
+                                    item.candidate_id
+                                  ) {
                                     handleSelectSynthetic(item.candidate_id);
+                                  } else {
+                                    setResult(item);
+                                    setSelectedResumeId("custom-upload");
+                                    setCandidateLabel(item.candidate_label);
                                   }
                                   setActiveTab("single");
                                 }}
@@ -892,7 +1194,12 @@ export default function HomePage() {
 
         {/* TAB 3: CONSISTENCY & RUBRIC EVAL LAB */}
         {activeTab === "eval" && (
-          <div className="space-y-5">
+          <div
+            id="panel-eval"
+            role="tabpanel"
+            aria-labelledby="tab-eval"
+            className="space-y-5"
+          >
             <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
